@@ -1,0 +1,76 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// The staging buffer contains raw bytes, but GLSL has no portable 8-bit
+// storage type. Each uint word holds four consecutive source bytes.
+layout(std430, binding = 0) readonly buffer SourceBuffer {
+    uint words[];
+};
+layout(rgba8, binding = 1) uniform image2D destination;
+
+layout(push_constant) uniform Constants {
+    uint width;
+    uint height;
+    uint format; // 0 NV12, 1 YUYV, 2 I420, 3 RGB24
+    uint range;  // 0 limited, 1 full
+    uint matrix; // 0 BT.601, 1 BT.709
+    uint _pad;
+};
+
+uint byteAt(uint index) {
+    return (words[index >> 2u] >> ((index & 3u) * 8u)) & 0xffu;
+}
+
+float clamp8(float v) {
+    return clamp(v, 0.0, 255.0);
+}
+
+vec3 yuv_to_rgb(float y, float u, float v) {
+    float yy = range == 1u ? y : (y - 16.0) * (255.0 / 219.0);
+    float uu = range == 1u ? (u - 128.0) : (u - 128.0) * (255.0 / 224.0);
+    float vv = range == 1u ? (v - 128.0) : (v - 128.0) * (255.0 / 224.0);
+
+    float kr = matrix == 1u ? 0.2126 : 0.2990;
+    float kb = matrix == 1u ? 0.0722 : 0.1140;
+    float kg = 1.0 - kr - kb;
+
+    float r = yy + 2.0 * (1.0 - kr) * vv;
+    float g = yy - (2.0 * kb * (1.0 - kb) / kg) * uu - (2.0 * kr * (1.0 - kr) / kg) * vv;
+    float b = yy + 2.0 * (1.0 - kb) * uu;
+    return vec3(clamp8(r), clamp8(g), clamp8(b));
+}
+
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy;
+    if (p.x >= width || p.y >= height) {
+        return;
+    }
+
+    vec3 rgb;
+    if (format == 0u) { // NV12: full Y plane, then interleaved U/V half plane.
+        uint yIndex = p.y * width + p.x;
+        uint chromaIndex = width * height + (p.y / 2u) * width + (p.x / 2u) * 2u;
+        rgb = yuv_to_rgb(float(byteAt(yIndex)), float(byteAt(chromaIndex)),
+                         float(byteAt(chromaIndex + 1u)));
+    } else if (format == 1u) { // YUYV: Y0 U Y1 V, two pixels per 4-byte group.
+        uint pairBase = (p.y * (width / 2u) + (p.x / 2u)) * 4u;
+        float y = float(byteAt(pairBase + (p.x & 1u) * 2u));
+        float u = float(byteAt(pairBase + 1u));
+        float v = float(byteAt(pairBase + 3u));
+        rgb = yuv_to_rgb(y, u, v);
+    } else if (format == 2u) { // I420: Y plane, U plane, V plane.
+        uint yIndex = p.y * width + p.x;
+        uint chromaOffset = (p.y / 2u) * (width / 2u) + (p.x / 2u);
+        uint uPlane = width * height;
+        uint vPlane = uPlane + (width * height) / 4u;
+        rgb = yuv_to_rgb(float(byteAt(yIndex)), float(byteAt(uPlane + chromaOffset)),
+                         float(byteAt(vPlane + chromaOffset)));
+    } else { // RGB24 from CPU MJPEG decode.
+        uint index = (p.y * width + p.x) * 3u;
+        rgb = vec3(float(byteAt(index)), float(byteAt(index + 1u)),
+                   float(byteAt(index + 2u)));
+    }
+
+    imageStore(destination, ivec2(p), vec4(rgb / 255.0, 1.0));
+}
